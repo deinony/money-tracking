@@ -1,7 +1,8 @@
 """Catatan Uang: personal finance dashboard.
 
-Local:  python app.py            -> SQLite file in data/, no login, localhost only.
-Hosted: set DATABASE_URL (Postgres), APP_PASSWORD and SECRET_KEY -> login required.
+Local:  python app.py            -> SQLite file in data/, localhost only. No login unless APP_USERS is set.
+Hosted: set DATABASE_URL (Postgres), APP_USERS and SECRET_KEY -> login required.
+APP_USERS=name:password,name2:password2  (each account sees only its own data)
 """
 import hashlib
 import hmac
@@ -21,17 +22,25 @@ from sqlalchemy import (Column, Float, MetaData, String, Table, create_engine, d
 from sqlalchemy.pool import NullPool
 
 ROOT = Path(__file__).parent
+if (ROOT / ".env").exists():  # local only: on Vercel set these in Settings, Environment Variables
+    for line in (ROOT / ".env").read_text().splitlines():
+        k, _, v = line.partition("=")
+        if k.strip() and not k.lstrip().startswith("#"):
+            os.environ.setdefault(k.strip(), v.strip().strip("'\""))
 # Neon via Vercel sets DATABASE_URL; databases migrated from the old Vercel Postgres may only have POSTGRES_URL.
 DB_URL = os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL") or ""
-PASSWORD = os.environ.get("APP_PASSWORD", "")
+# Passwords may not contain ","; a name is everything before the first ":".
+USERS = dict(u.strip().partition(":")[::2] for u in os.environ.get("APP_USERS", "").split(",") if u.strip())
 SECRET = os.environ.get("SECRET_KEY", "")
-HOSTED = bool(os.environ.get("VERCEL") or DB_URL or PASSWORD)
+HOSTED = bool(os.environ.get("VERCEL") or DB_URL)
+LOGIN = HOSTED or bool(USERS)
 
 # Fail closed: never serve financial data online without a login and a real database.
-if HOSTED:
+if LOGIN:
     problems = [m for bad, m in [
-        (not re.match(r"postgres(ql)?://", DB_URL), "DATABASE_URL must be a Postgres URL"),
-        (len(PASSWORD) < 12, "APP_PASSWORD must have at least 12 characters"),
+        (HOSTED and not re.match(r"postgres(ql)?://", DB_URL), "DATABASE_URL must be a Postgres URL"),
+        (not USERS, "APP_USERS must list at least one name:password"),
+        (any(not n or len(pw) < 10 for n, pw in USERS.items()), "every APP_USERS password needs at least 10 characters"),
         (len(SECRET) < 32, "SECRET_KEY must have at least 32 characters"),
     ] if bad]
     if problems:
@@ -43,7 +52,7 @@ app.config.update(
     MAX_CONTENT_LENGTH=4 * 1024 * 1024,  # Vercel rejects bodies above 4.5 MB
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=HOSTED,
+    SESSION_COOKIE_SECURE=HOSTED,  # local login runs on plain http
     PERMANENT_SESSION_LIFETIME=timedelta(days=30),
     # Without a login only this computer may ask (also blocks DNS rebinding).
     TRUSTED_HOSTS=None if HOSTED else ["localhost", "127.0.0.1"],
@@ -59,7 +68,9 @@ else:
     engine = create_engine(f"sqlite:///{ROOT / 'data' / 'uang.db'}")
 
 meta = MetaData()  # "uang_" prefix: the database may be shared with other projects
-TX = Table("uang_tx", meta,
+# Owner = login name ("" without login). New table names: the old ones had no owner column.
+TX = Table("uang_user_tx", meta,
+           Column("owner", String(64), primary_key=True),
            Column("id", String(64), primary_key=True),
            Column("day", String(10), nullable=False, index=True),
            Column("account", String, nullable=False),
@@ -68,7 +79,8 @@ TX = Table("uang_tx", meta,
            Column("kind", String(1), nullable=False),  # x expense, i income, t transfer
            Column("category", String, nullable=False))
 # Kept apart from tx so corrections survive a re-import of the same file.
-EDIT = Table("uang_category_edit", meta,
+EDIT = Table("uang_user_category_edit", meta,
+             Column("owner", String(64), primary_key=True),
              Column("tx_id", String(64), primary_key=True),
              Column("category", String, nullable=False))
 FAIL = Table("uang_login_fail", meta, Column("at", Float, primary_key=True))
@@ -81,8 +93,13 @@ def prepare():
     if not _ready:
         meta.create_all(engine)
         _ready = True
-    if HOSTED and request.path.startswith("/api/") and request.path != "/api/login" and not session.get("ok"):
+    # Checked every request, so removing an account from APP_USERS locks it out at once.
+    if LOGIN and request.path.startswith("/api/") and request.path != "/api/login" and session.get("user") not in USERS:
         return jsonify(error="Masuk dulu."), 401
+
+
+def me():
+    return session.get("user", "") if LOGIN else ""
 
 
 @app.after_request
@@ -164,7 +181,7 @@ def home():
 
 @app.post("/api/login")
 def login():
-    if not HOSTED:
+    if not LOGIN:
         return jsonify(ok=True)
     now = time.time()
     with engine.begin() as c:
@@ -172,12 +189,16 @@ def login():
         # ponytail: global limit, so an attacker can block new logins for 15 minutes; go per-IP if that happens
         if c.scalar(select(func.count()).select_from(FAIL)) >= 10:
             return jsonify(error="Terlalu banyak percobaan. Coba lagi 15 menit lagi."), 429
-        given = str((request.get_json(silent=True) or {}).get("password", ""))
-        if not hmac.compare_digest(given.encode(), PASSWORD.encode()):
+        body = request.get_json(silent=True) or {}
+        name, given = str(body.get("username", "")).strip().lower(), str(body.get("password", ""))
+        real = USERS.get(name)
+        # Compare even for an unknown name, so timing does not reveal which names exist.
+        if not hmac.compare_digest(given.encode(), (real or secrets.token_hex(16)).encode()) or real is None:
             c.execute(insert(FAIL).values(at=now))
-            return jsonify(error="Kata sandi salah."), 401
+            return jsonify(error="Username atau kata sandi salah."), 401
+    session.clear()
     session.permanent = True
-    session["ok"] = True
+    session["user"] = name
     return jsonify(ok=True)
 
 
@@ -189,10 +210,12 @@ def logout():
 
 @app.get("/api/tx")
 def list_tx():
-    q = select(TX, EDIT.c.category.label("edited")).outerjoin(EDIT, EDIT.c.tx_id == TX.c.id).order_by(TX.c.day.desc(), TX.c.id)
+    q = (select(TX, EDIT.c.category.label("edited"))
+         .outerjoin(EDIT, (EDIT.c.tx_id == TX.c.id) & (EDIT.c.owner == TX.c.owner))
+         .where(TX.c.owner == me()).order_by(TX.c.day.desc(), TX.c.id))
     with engine.connect() as c:
         rows = c.execute(q).all()
-    return jsonify(login=HOSTED, tx=[dict(id=r.id, d=r.day, a=r.account, n=r.note, v=r.amount, k=r.kind,
+    return jsonify(login=LOGIN, user=me(), tx=[dict(id=r.id, d=r.day, a=r.account, n=r.note, v=r.amount, k=r.kind,
                                           c=r.edited or r.category) for r in rows])
 
 
@@ -206,14 +229,14 @@ def import_file():
     except ValueError as e:
         return jsonify(error=str(e)), 400
     first, last = min(t["day"] for t in tx), max(t["day"] for t in tx)
-    inside = TX.c.day.between(first, last)
+    inside = (TX.c.owner == me()) & TX.c.day.between(first, last)
     # A file replaces everything inside its own date range, so importing twice never doubles data.
     with engine.begin() as c:
         hit = c.scalar(select(func.count()).select_from(TX).where(inside))
         if hit and request.form.get("replace") != "1":
             return jsonify(replace=hit, first=first, last=last, count=len(tx)), 409
         c.execute(delete(TX).where(inside))
-        c.execute(insert(TX), tx)
+        c.execute(insert(TX), [dict(t, owner=me()) for t in tx])
     return jsonify(count=len(tx), skipped=bad, last=last)
 
 
@@ -225,18 +248,18 @@ def set_category():
             and isinstance(category, str) and 0 < len(category.strip()) <= 60):
         return jsonify(error="Permintaan tidak valid."), 400
     with engine.begin() as c:
-        known = c.scalars(select(TX.c.id).where(TX.c.id.in_(ids), TX.c.kind != "t")).all()
+        known = c.scalars(select(TX.c.id).where(TX.c.owner == me(), TX.c.id.in_(ids), TX.c.kind != "t")).all()
         if known:
-            c.execute(delete(EDIT).where(EDIT.c.tx_id.in_(known)))
-            c.execute(insert(EDIT), [dict(tx_id=i, category=category.strip()) for i in known])
+            c.execute(delete(EDIT).where(EDIT.c.owner == me(), EDIT.c.tx_id.in_(known)))
+            c.execute(insert(EDIT), [dict(owner=me(), tx_id=i, category=category.strip()) for i in known])
     return jsonify(count=len(known))
 
 
 @app.delete("/api/tx")
 def wipe():
     with engine.begin() as c:
-        c.execute(delete(EDIT))
-        c.execute(delete(TX))
+        c.execute(delete(EDIT).where(EDIT.c.owner == me()))
+        c.execute(delete(TX).where(TX.c.owner == me()))
     return jsonify(ok=True)
 
 

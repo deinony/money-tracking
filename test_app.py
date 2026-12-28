@@ -15,6 +15,7 @@ ROWS = [[D, "BCA", "☕️Coffe", None, "kopi go", 8000, "Exp."],
         [datetime(2026, 11, 1), "BCA", "Cash", None, "tarik", 500, "Transfer-Out"],
         ["rusak", "BCA", "Food", None, "x", 1, "Exp."]]
 PW = "kata-sandi-panjang"
+USERS = f"ana:{PW},budi:{PW}-2"
 
 
 def xlsx(rows=ROWS, head=HEAD):
@@ -27,8 +28,8 @@ def xlsx(rows=ROWS, head=HEAD):
 
 
 def load(mp, **env):
-    for k in ("VERCEL", "DATABASE_URL", "POSTGRES_URL", "APP_PASSWORD", "SECRET_KEY"):
-        mp.delenv(k, raising=False)
+    for k in ("VERCEL", "DATABASE_URL", "POSTGRES_URL", "APP_USERS", "SECRET_KEY"):
+        mp.setenv(k, "")  # empty, not deleted: app.py must not fill them from a local .env
     for k, v in env.items():
         mp.setenv(k, v)
     import app
@@ -42,7 +43,7 @@ def m(request, monkeypatch, tmp_path):
         url = os.environ.get("TEST_DATABASE_URL")
         if not url:
             pytest.skip("TEST_DATABASE_URL not set")
-        mod = load(monkeypatch, POSTGRES_URL=url, APP_PASSWORD=PW, SECRET_KEY="s" * 32)
+        mod = load(monkeypatch, POSTGRES_URL=url, APP_USERS=USERS, SECRET_KEY="s" * 32)
         mod.meta.drop_all(mod.engine)
     else:
         mod = load(monkeypatch)
@@ -54,8 +55,8 @@ def m(request, monkeypatch, tmp_path):
 def c(m):
     c = m.app.test_client()
     c.base = "https://localhost"
-    if m.HOSTED:
-        assert c.post("/api/login", json={"password": PW}, base_url=c.base).status_code == 200
+    if m.LOGIN:
+        assert c.post("/api/login", json={"username": "Ana", "password": PW}, base_url=c.base).status_code == 200
     return c
 
 
@@ -96,18 +97,38 @@ def test_bad_input(c):
 
 
 def test_login(m):
-    if not m.HOSTED:
+    if not m.LOGIN:
         assert m.app.test_client().get("/api/tx", base_url="http://evil.example").status_code == 400
         return
     c, b = m.app.test_client(), "https://uang.example"
     calls = [("get", "/api/tx"), ("delete", "/api/tx"), ("post", "/api/import"), ("post", "/api/category")]
     assert all(getattr(c, k)(u, base_url=b).status_code == 401 for k, u in calls)
-    assert [c.post("/api/login", json={"password": "salah"}, base_url=b).status_code for _ in range(11)] == [401] * 10 + [429]
+    assert c.post("/api/login", json={"username": "budi", "password": PW}, base_url=b).status_code == 401
+    assert c.post("/api/login", json={"username": "x", "password": PW}, base_url=b).status_code == 401
+    assert [c.post("/api/login", json={"username": "ana", "password": "salah"}, base_url=b).status_code for _ in range(9)] == [401] * 8 + [429]
 
 
 def test_hosted_refuses_unsafe_config(monkeypatch):
     pg = "postgresql://x/y"
-    for env in [{"VERCEL": "1"}, {"DATABASE_URL": pg}, {"DATABASE_URL": pg, "APP_PASSWORD": "pendek", "SECRET_KEY": "s" * 32},
-                {"DATABASE_URL": "sqlite:///x.db", "APP_PASSWORD": PW, "SECRET_KEY": "s" * 32}]:
+    for env in [{"VERCEL": "1"}, {"DATABASE_URL": pg}, {"DATABASE_URL": pg, "APP_USERS": "ana:pendek", "SECRET_KEY": "s" * 32},
+                {"DATABASE_URL": "sqlite:///x.db", "APP_USERS": USERS, "SECRET_KEY": "s" * 32},
+                {"APP_USERS": USERS}]:
         with pytest.raises(RuntimeError):
             load(monkeypatch, **env)
+
+
+def test_accounts_see_only_own_data(monkeypatch, tmp_path):
+    from sqlalchemy import create_engine
+    m = load(monkeypatch, APP_USERS=USERS, SECRET_KEY="s" * 32)  # local login, SQLite
+    m.engine = create_engine(f"sqlite:///{tmp_path / 't.db'}")
+    ana, budi = m.app.test_client(), m.app.test_client()
+    for c, name, pw in [(ana, "ana", PW), (budi, "budi", PW + "-2")]:
+        c.base = "http://localhost"
+        assert c.post("/api/login", json={"username": name, "password": pw}, base_url=c.base).status_code == 200
+    assert send(ana).status_code == 200
+    assert rows(budi) == [] and send(budi).status_code == 200  # same file, no clash, no 409
+    kopi = [t["id"] for t in rows(budi) if t["c"] == "Kopi"]
+    budi.post("/api/category", json={"ids": kopi, "category": "Makan"}, base_url=budi.base)
+    assert "Makan" not in {t["c"] for t in rows(ana)}
+    budi.delete("/api/tx", base_url=budi.base)
+    assert len(rows(ana)) == 4 and rows(budi) == []
