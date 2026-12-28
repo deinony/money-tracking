@@ -1,0 +1,249 @@
+"""Catatan Uang: personal finance dashboard.
+
+Local:  python app.py            -> SQLite file in data/, no login, localhost only.
+Hosted: set DATABASE_URL (Postgres), APP_PASSWORD and SECRET_KEY -> login required.
+"""
+import hashlib
+import hmac
+import io
+import os
+import re
+import secrets
+import time
+from collections import Counter
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import openpyxl
+from flask import Flask, jsonify, request, send_from_directory, session
+from sqlalchemy import (Column, Float, MetaData, String, Table, create_engine, delete, func,
+                        insert, select)
+from sqlalchemy.pool import NullPool
+
+ROOT = Path(__file__).parent
+# Neon via Vercel sets DATABASE_URL; databases migrated from the old Vercel Postgres may only have POSTGRES_URL.
+DB_URL = os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL") or ""
+PASSWORD = os.environ.get("APP_PASSWORD", "")
+SECRET = os.environ.get("SECRET_KEY", "")
+HOSTED = bool(os.environ.get("VERCEL") or DB_URL or PASSWORD)
+
+# Fail closed: never serve financial data online without a login and a real database.
+if HOSTED:
+    problems = [m for bad, m in [
+        (not re.match(r"postgres(ql)?://", DB_URL), "DATABASE_URL must be a Postgres URL"),
+        (len(PASSWORD) < 12, "APP_PASSWORD must have at least 12 characters"),
+        (len(SECRET) < 32, "SECRET_KEY must have at least 32 characters"),
+    ] if bad]
+    if problems:
+        raise RuntimeError("Hosted mode is not configured: " + "; ".join(problems))
+
+app = Flask(__name__, static_folder=None)
+app.config.update(
+    SECRET_KEY=SECRET or secrets.token_hex(32),
+    MAX_CONTENT_LENGTH=4 * 1024 * 1024,  # Vercel rejects bodies above 4.5 MB
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=HOSTED,
+    PERMANENT_SESSION_LIFETIME=timedelta(days=30),
+    # Without a login only this computer may ask (also blocks DNS rebinding).
+    TRUSTED_HOSTS=None if HOSTED else ["localhost", "127.0.0.1"],
+)
+
+# ---------- Database ----------
+if HOSTED:
+    # NullPool and no prepared statements: safe for serverless and pooled Postgres.
+    engine = create_engine(re.sub(r"^postgres(ql)?://", "postgresql+psycopg://", DB_URL),
+                           poolclass=NullPool, connect_args={"prepare_threshold": None})
+else:
+    (ROOT / "data").mkdir(exist_ok=True)
+    engine = create_engine(f"sqlite:///{ROOT / 'data' / 'uang.db'}")
+
+meta = MetaData()  # "uang_" prefix: the database may be shared with other projects
+TX = Table("uang_tx", meta,
+           Column("id", String(64), primary_key=True),
+           Column("day", String(10), nullable=False, index=True),
+           Column("account", String, nullable=False),
+           Column("note", String, nullable=False),
+           Column("amount", Float, nullable=False),
+           Column("kind", String(1), nullable=False),  # x expense, i income, t transfer
+           Column("category", String, nullable=False))
+# Kept apart from tx so corrections survive a re-import of the same file.
+EDIT = Table("uang_category_edit", meta,
+             Column("tx_id", String(64), primary_key=True),
+             Column("category", String, nullable=False))
+FAIL = Table("uang_login_fail", meta, Column("at", Float, primary_key=True))
+_ready = False
+
+
+@app.before_request
+def prepare():
+    global _ready
+    if not _ready:
+        meta.create_all(engine)
+        _ready = True
+    if HOSTED and request.path.startswith("/api/") and request.path != "/api/login" and not session.get("ok"):
+        return jsonify(error="Masuk dulu."), 401
+
+
+@app.after_request
+def headers(r):
+    r.headers["X-Content-Type-Options"] = "nosniff"
+    r.headers["X-Frame-Options"] = "DENY"
+    r.headers["Referrer-Policy"] = "no-referrer"
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+# ---------- Excel ----------
+NAMES = {"food": "Makan", "kost": "Kost", "apparel": "Pakaian", "other": "Lainnya", "family": "Keluarga",
+         "coffe": "Kopi", "coffee": "Kopi", "transport": "Transport", "technology": "Teknologi",
+         "internet": "Internet", "skincare": "Skincare", "health": "Kesehatan", "salary": "Gaji",
+         "project": "Project"}
+COLUMNS = ["Period", "Accounts", "Category", "Note", "IDR", "Income/Expense"]
+
+
+def clean_category(s):
+    s = re.sub(r"[^\w &/-]", "", str(s or "")).strip()
+    return NAMES.get(s.lower(), s) or "Lainnya"
+
+
+def to_day(v):
+    if isinstance(v, (datetime, date)):
+        return v.strftime("%Y-%m-%d")
+    m = re.match(r"\d{4}-\d\d-\d\d", str(v or ""))
+    try:
+        return date.fromisoformat(m[0]).isoformat() if m else None
+    except ValueError:
+        return None
+
+
+def parse(data):
+    """Return (transactions, number of unreadable rows). Raise ValueError with a user-facing message."""
+    try:
+        rows = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True).worksheets[0].iter_rows(values_only=True)
+        head = [str(c or "").strip() for c in next(rows, [])]
+        rows = list(rows)
+    except Exception:
+        raise ValueError("File ini tidak bisa dibaca sebagai Excel .xlsx.")
+    missing = [c for c in COLUMNS if c not in head]
+    if missing:
+        raise ValueError("Kolom tidak ditemukan: " + ", ".join(missing) + ".")
+    at = [head.index(c) for c in COLUMNS]  # first match: the export repeats "Accounts"
+    out, seen, bad = [], Counter(), 0
+    for r in rows:
+        if not any(c not in (None, "") for c in r):
+            continue
+        r = list(r) + [None] * (len(head) - len(r))
+        period, account, category, note, amount, kind = (r[i] for i in at)
+        day, kind = to_day(period), str(kind or "").lower()
+        k = "x" if kind.startswith("exp") else "i" if kind.startswith("income") else "t" if kind.startswith("transfer") else None
+        try:
+            amount = float(amount)
+            valid = abs(amount) < 1e15  # also rejects nan and inf
+        except (TypeError, ValueError):
+            valid = False
+        if not (day and k and valid):
+            bad += 1
+            continue
+        account, note = str(account or "Tanpa akun").strip(), str(note if note is not None else "").strip()
+        key = "|".join([day, account, note, f"{amount:.2f}", kind])
+        seen[key] += 1  # identical purchases on one day stay separate rows
+        out.append(dict(id=hashlib.sha256(f"{key}|{seen[key]}".encode()).hexdigest(), day=day,
+                        account="Tanpa akun" if account == "Bank Accounts" else account, note=note,
+                        amount=amount, kind=k, category="Transfer" if k == "t" else clean_category(category)))
+    if not out:
+        raise ValueError("Tidak ada transaksi di file ini.")
+    return out, bad
+
+
+# ---------- Routes ----------
+@app.get("/")
+def home():
+    return send_from_directory(ROOT / "web", "index.html")
+
+
+@app.post("/api/login")
+def login():
+    if not HOSTED:
+        return jsonify(ok=True)
+    now = time.time()
+    with engine.begin() as c:
+        c.execute(delete(FAIL).where(FAIL.c.at < now - 900))
+        # ponytail: global limit, so an attacker can block new logins for 15 minutes; go per-IP if that happens
+        if c.scalar(select(func.count()).select_from(FAIL)) >= 10:
+            return jsonify(error="Terlalu banyak percobaan. Coba lagi 15 menit lagi."), 429
+        given = str((request.get_json(silent=True) or {}).get("password", ""))
+        if not hmac.compare_digest(given.encode(), PASSWORD.encode()):
+            c.execute(insert(FAIL).values(at=now))
+            return jsonify(error="Kata sandi salah."), 401
+    session.permanent = True
+    session["ok"] = True
+    return jsonify(ok=True)
+
+
+@app.post("/api/logout")
+def logout():
+    session.clear()
+    return jsonify(ok=True)
+
+
+@app.get("/api/tx")
+def list_tx():
+    q = select(TX, EDIT.c.category.label("edited")).outerjoin(EDIT, EDIT.c.tx_id == TX.c.id).order_by(TX.c.day.desc(), TX.c.id)
+    with engine.connect() as c:
+        rows = c.execute(q).all()
+    return jsonify(login=HOSTED, tx=[dict(id=r.id, d=r.day, a=r.account, n=r.note, v=r.amount, k=r.kind,
+                                          c=r.edited or r.category) for r in rows])
+
+
+@app.post("/api/import")
+def import_file():
+    f = request.files.get("file")
+    if not f:
+        return jsonify(error="Pilih file Excel dulu."), 400
+    try:
+        tx, bad = parse(f.read())
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    first, last = min(t["day"] for t in tx), max(t["day"] for t in tx)
+    inside = TX.c.day.between(first, last)
+    # A file replaces everything inside its own date range, so importing twice never doubles data.
+    with engine.begin() as c:
+        hit = c.scalar(select(func.count()).select_from(TX).where(inside))
+        if hit and request.form.get("replace") != "1":
+            return jsonify(replace=hit, first=first, last=last, count=len(tx)), 409
+        c.execute(delete(TX).where(inside))
+        c.execute(insert(TX), tx)
+    return jsonify(count=len(tx), skipped=bad, last=last)
+
+
+@app.post("/api/category")
+def set_category():
+    body = request.get_json(silent=True) or {}
+    ids, category = body.get("ids"), body.get("category")
+    if not (isinstance(ids, list) and 0 < len(ids) <= 5000 and all(isinstance(i, str) for i in ids)
+            and isinstance(category, str) and 0 < len(category.strip()) <= 60):
+        return jsonify(error="Permintaan tidak valid."), 400
+    with engine.begin() as c:
+        known = c.scalars(select(TX.c.id).where(TX.c.id.in_(ids), TX.c.kind != "t")).all()
+        if known:
+            c.execute(delete(EDIT).where(EDIT.c.tx_id.in_(known)))
+            c.execute(insert(EDIT), [dict(tx_id=i, category=category.strip()) for i in known])
+    return jsonify(count=len(known))
+
+
+@app.delete("/api/tx")
+def wipe():
+    with engine.begin() as c:
+        c.execute(delete(EDIT))
+        c.execute(delete(TX))
+    return jsonify(ok=True)
+
+
+@app.errorhandler(413)
+def too_big(_):
+    return jsonify(error="File terlalu besar. Batasnya 4 MB."), 413
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=int(os.environ.get("PORT", 5001)))
