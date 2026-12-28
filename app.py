@@ -1,4 +1,4 @@
-"""Catatan Uang: personal finance dashboard.
+"""Deinony Cash: personal finance dashboard.
 
 Local:  python app.py            -> SQLite file in data/, localhost only. No login unless APP_USERS is set.
 Hosted: set DATABASE_URL (Postgres), APP_USERS and SECRET_KEY -> login required.
@@ -111,7 +111,7 @@ def headers(r):
     r.headers["X-Content-Type-Options"] = "nosniff"
     r.headers["X-Frame-Options"] = "DENY"
     r.headers["Referrer-Policy"] = "no-referrer"
-    r.headers["Cache-Control"] = "no-store"
+    r.headers.setdefault("Cache-Control", "no-store")
     return r
 
 
@@ -181,6 +181,18 @@ def parse(data):
 @app.get("/")
 def home():
     return send_from_directory(ROOT / "web", "index.html")
+
+
+# Home-screen icons: iOS ignores SVG favicons and looks for /apple-touch-icon.png.
+ICONS = {"apple-touch-icon.png": "icon-180.png", "icon-192.png": "icon-192.png",
+         "icon-512.png": "icon-512.png", "manifest.webmanifest": "manifest.webmanifest"}
+
+
+@app.get("/<any('apple-touch-icon.png', 'icon-192.png', 'icon-512.png', 'manifest.webmanifest'):name>")
+def icon(name):
+    r = send_from_directory(ROOT / "web", ICONS[name])
+    r.headers["Cache-Control"] = "public, max-age=86400"
+    return r
 
 
 @app.post("/api/login")

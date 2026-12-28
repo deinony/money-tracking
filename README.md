@@ -1,4 +1,4 @@
-# Catatan Uang
+# Deinony Cash
 
 Dashboard keuangan pribadi dari ekspor Excel. Flask + SQLAlchemy, satu halaman HTML.
 
