@@ -132,3 +132,16 @@ def test_accounts_see_only_own_data(monkeypatch, tmp_path):
     assert "Makan" not in {t["c"] for t in rows(ana)}
     budi.delete("/api/tx", base_url=budi.base)
     assert len(rows(ana)) == 4 and rows(budi) == []
+
+
+def test_manual_entry(c):
+    ok = dict(day="2026-11-30", kind="x", amount=15000, category="Makan", account="BCA", note="nasi")
+    for bad in [dict(ok, amount=0), dict(ok, amount="15000"), dict(ok, kind="t"), dict(ok, day="besok"), dict(ok, account="")]:
+        assert c.post("/api/tx", json=bad, base_url=c.base).status_code == 400
+    mid = c.post("/api/tx", json=ok, base_url=c.base).get_json()["id"]
+    assert send(c, replace="1").status_code == 200  # import over the same day keeps the manual entry
+    assert sum(t["v"] for t in rows(c) if t["k"] == "x") == 16000 + 15000
+    imported = next(t["id"] for t in rows(c) if not t["id"].startswith("m:"))
+    assert c.delete(f"/api/tx/{imported}", base_url=c.base).status_code == 400
+    assert c.delete(f"/api/tx/{mid}", base_url=c.base).status_code == 200
+    assert c.delete(f"/api/tx/{mid}", base_url=c.base).status_code == 404 and len(rows(c)) == 4

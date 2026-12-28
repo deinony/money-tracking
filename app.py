@@ -229,8 +229,9 @@ def import_file():
     except ValueError as e:
         return jsonify(error=str(e)), 400
     first, last = min(t["day"] for t in tx), max(t["day"] for t in tx)
-    inside = (TX.c.owner == me()) & TX.c.day.between(first, last)
     # A file replaces everything inside its own date range, so importing twice never doubles data.
+    # Manual entries ("m:" ids) are never replaced: they exist only here.
+    inside = (TX.c.owner == me()) & TX.c.day.between(first, last) & ~TX.c.id.startswith(MANUAL)
     with engine.begin() as c:
         hit = c.scalar(select(func.count()).select_from(TX).where(inside))
         if hit and request.form.get("replace") != "1":
@@ -238,6 +239,34 @@ def import_file():
         c.execute(delete(TX).where(inside))
         c.execute(insert(TX), [dict(t, owner=me()) for t in tx])
     return jsonify(count=len(tx), skipped=bad, last=last)
+
+
+MANUAL = "m:"
+
+
+@app.post("/api/tx")
+def add_tx():
+    b = request.get_json(silent=True) or {}
+    day, kind, amount = to_day(b.get("day")), b.get("kind"), b.get("amount")
+    category, account, note = (str(b.get(k) or "").strip() for k in ("category", "account", "note"))
+    if not (day and kind in ("x", "i") and type(amount) in (int, float) and 0 < amount < 1e15
+            and 0 < len(category) <= 60 and 0 < len(account) <= 60 and len(note) <= 200):
+        return jsonify(error="Isi tanggal, nominal, kategori, dan akun dengan benar."), 400
+    tx = dict(owner=me(), id=MANUAL + secrets.token_hex(16), day=day, account=account, note=note,
+              amount=float(amount), kind=kind, category=category)
+    with engine.begin() as c:
+        c.execute(insert(TX).values(**tx))
+    return jsonify(id=tx["id"])
+
+
+@app.delete("/api/tx/<tx_id>")
+def delete_tx(tx_id):
+    if not tx_id.startswith(MANUAL):
+        return jsonify(error="Hanya transaksi yang dicatat manual yang bisa dihapus."), 400
+    with engine.begin() as c:
+        c.execute(delete(EDIT).where(EDIT.c.owner == me(), EDIT.c.tx_id == tx_id))
+        n = c.execute(delete(TX).where(TX.c.owner == me(), TX.c.id == tx_id)).rowcount
+    return (jsonify(ok=True), 200) if n else (jsonify(error="Transaksi tidak ditemukan."), 404)
 
 
 @app.post("/api/category")
