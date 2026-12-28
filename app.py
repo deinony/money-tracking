@@ -191,7 +191,7 @@ ICONS = {"apple-touch-icon.png": "icon-180.png", "icon-192.png": "icon-192.png",
 @app.get("/<any('apple-touch-icon.png', 'icon-192.png', 'icon-512.png', 'manifest.webmanifest'):name>")
 def icon(name):
     r = send_from_directory(ROOT / "web", ICONS[name])
-    r.headers["Cache-Control"] = "public, max-age=86400"
+    r.headers["Cache-Control"] = "private, max-age=86400"  # private: a logged-in response also refreshes the session cookie
     return r
 
 
