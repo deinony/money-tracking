@@ -83,6 +83,10 @@ EDIT = Table("uang_user_category_edit", meta,
              Column("owner", String(64), primary_key=True),
              Column("tx_id", String(64), primary_key=True),
              Column("category", String, nullable=False))
+# Imported rows the owner deleted or edited: a re-import of the same file must not bring them back.
+HIDE = Table("uang_user_hidden", meta,
+             Column("owner", String(64), primary_key=True),
+             Column("tx_id", String(64), primary_key=True))
 FAIL = Table("uang_login_fail", meta, Column("at", Float, primary_key=True))
 _ready = False
 
@@ -236,36 +240,69 @@ def import_file():
         hit = c.scalar(select(func.count()).select_from(TX).where(inside))
         if hit and request.form.get("replace") != "1":
             return jsonify(replace=hit, first=first, last=last, count=len(tx)), 409
+        hidden = set(c.scalars(select(HIDE.c.tx_id).where(HIDE.c.owner == me())))
         c.execute(delete(TX).where(inside))
-        c.execute(insert(TX), [dict(t, owner=me()) for t in tx])
+        keep = [dict(t, owner=me()) for t in tx if t["id"] not in hidden]
+        if keep:
+            c.execute(insert(TX), keep)
     return jsonify(count=len(tx), skipped=bad, last=last)
 
 
 MANUAL = "m:"
 
 
-@app.post("/api/tx")
-def add_tx():
+BAD_TX = "Isi tanggal, nominal, kategori, dan akun dengan benar."
+
+
+def read_tx():
+    """The posted transaction as a row without owner and id, or None when invalid."""
     b = request.get_json(silent=True) or {}
     day, kind, amount = to_day(b.get("day")), b.get("kind"), b.get("amount")
     category, account, note = (str(b.get(k) or "").strip() for k in ("category", "account", "note"))
     if not (day and kind in ("x", "i") and type(amount) in (int, float) and 0 < amount < 1e15
             and 0 < len(category) <= 60 and 0 < len(account) <= 60 and len(note) <= 200):
-        return jsonify(error="Isi tanggal, nominal, kategori, dan akun dengan benar."), 400
-    tx = dict(owner=me(), id=MANUAL + secrets.token_hex(16), day=day, account=account, note=note,
-              amount=float(amount), kind=kind, category=category)
+        return None
+    return dict(day=day, account=account, note=note, amount=float(amount), kind=kind, category=category)
+
+
+def drop(c, tx_id):
+    """Delete one of the owner's rows; an imported one is also hidden from later imports."""
+    c.execute(delete(EDIT).where(EDIT.c.owner == me(), EDIT.c.tx_id == tx_id))
+    n = c.execute(delete(TX).where(TX.c.owner == me(), TX.c.id == tx_id)).rowcount
+    if n and not tx_id.startswith(MANUAL):
+        c.execute(insert(HIDE).values(owner=me(), tx_id=tx_id))
+    return n
+
+
+@app.post("/api/tx")
+def add_tx():
+    tx = read_tx()
+    if not tx:
+        return jsonify(error=BAD_TX), 400
+    tx.update(owner=me(), id=MANUAL + secrets.token_hex(16))
     with engine.begin() as c:
+        c.execute(insert(TX).values(**tx))
+    return jsonify(id=tx["id"])
+
+
+@app.put("/api/tx/<tx_id>")
+def edit_tx(tx_id):
+    """An edited row becomes a manual one, so a re-import never overwrites the edit."""
+    tx = read_tx()
+    if not tx:
+        return jsonify(error=BAD_TX), 400
+    tx.update(owner=me(), id=MANUAL + secrets.token_hex(16))
+    with engine.begin() as c:
+        if not drop(c, tx_id):
+            return jsonify(error="Transaksi tidak ditemukan."), 404
         c.execute(insert(TX).values(**tx))
     return jsonify(id=tx["id"])
 
 
 @app.delete("/api/tx/<tx_id>")
 def delete_tx(tx_id):
-    if not tx_id.startswith(MANUAL):
-        return jsonify(error="Hanya transaksi yang dicatat manual yang bisa dihapus."), 400
     with engine.begin() as c:
-        c.execute(delete(EDIT).where(EDIT.c.owner == me(), EDIT.c.tx_id == tx_id))
-        n = c.execute(delete(TX).where(TX.c.owner == me(), TX.c.id == tx_id)).rowcount
+        n = drop(c, tx_id)
     return (jsonify(ok=True), 200) if n else (jsonify(error="Transaksi tidak ditemukan."), 404)
 
 
@@ -287,8 +324,8 @@ def set_category():
 @app.delete("/api/tx")
 def wipe():
     with engine.begin() as c:
-        c.execute(delete(EDIT).where(EDIT.c.owner == me()))
-        c.execute(delete(TX).where(TX.c.owner == me()))
+        for t in (EDIT, HIDE, TX):
+            c.execute(delete(t).where(t.c.owner == me()))
     return jsonify(ok=True)
 
 

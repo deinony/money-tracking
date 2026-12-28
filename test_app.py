@@ -141,7 +141,20 @@ def test_manual_entry(c):
     mid = c.post("/api/tx", json=ok, base_url=c.base).get_json()["id"]
     assert send(c, replace="1").status_code == 200  # import over the same day keeps the manual entry
     assert sum(t["v"] for t in rows(c) if t["k"] == "x") == 16000 + 15000
-    imported = next(t["id"] for t in rows(c) if not t["id"].startswith("m:"))
-    assert c.delete(f"/api/tx/{imported}", base_url=c.base).status_code == 400
     assert c.delete(f"/api/tx/{mid}", base_url=c.base).status_code == 200
     assert c.delete(f"/api/tx/{mid}", base_url=c.base).status_code == 404 and len(rows(c)) == 4
+
+
+def test_edit_and_delete_survive_reimport(c):
+    send(c)
+    tx = rows(c)
+    gaji = next(t["id"] for t in tx if t["c"] == "Gaji")
+    kopi = next(t["id"] for t in tx if t["c"] == "Kopi")
+    edit = dict(day="2026-11-02", kind="i", amount=12000, category="Bonus", account="BNI", note="gaji+")
+    assert c.put(f"/api/tx/{gaji}", json=dict(edit, amount=-1), base_url=c.base).status_code == 400
+    assert c.put(f"/api/tx/{gaji}", json=edit, base_url=c.base).status_code == 200
+    assert c.delete(f"/api/tx/{kopi}", base_url=c.base).status_code == 200
+    assert c.put(f"/api/tx/{kopi}", json=edit, base_url=c.base).status_code == 404
+    assert send(c, replace="1").status_code == 200  # neither the old Gaji nor the deleted Kopi comes back
+    after = sorted((t["c"], t["v"]) for t in rows(c))
+    assert after == [("Bonus", 12000), ("Kopi", 8000), ("Transfer", 500)]
