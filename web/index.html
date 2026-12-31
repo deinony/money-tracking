@@ -210,8 +210,17 @@ async function setCat(ids,c){
 }
 
 /* ---------- Insights ---------- */
+// Days of month m without any record, from the very first record up to yesterday (today is not over yet).
+function emptyDays(m){
+  const has=new Set(TX().map(t=>t.d)),first=[...has].sort()[0]
+  return Array.from({length:daysIn(m)},(_,i)=>`${m}-${String(i+1).padStart(2,'0')}`).filter(d=>d>=first&&d<today()&&!has.has(d))
+}
+// [4,10,11,12] becomes "4, 10–12"
+const ranges=l=>l.reduce((a,n)=>{const z=a.at(-1);if(z&&n===z[1]+1)z[1]=n;else a.push([n,n]);return a},[]).map(([a,b])=>a===b?a:a+'–'+b).join(', ')
 function insights(cur,prev){
-  const o=[],X=ex(cur),T=sum(X);if(!T)return o
+  const o=[],X=ex(cur),T=sum(X),gap=month==='all'?[]:emptyDays(month)
+  if(gap.length)o.push(['🕳️',`${gap.length} hari tanpa transaksi`,`Tanggal ${ranges(gap.map(d=>+d.slice(8)))}. Lupa dicatat? Klik untuk isi tanggal ${+gap[0].slice(8)}.`,{d:gap[0]}])
+  if(!T)return o
   const g=by(X,t=>groupOf(t.c))[0];o.push(['📊',`${g.k} mengambil ${pct(g.v,T)} pengeluaran`,`${jt(g.v)} dari ${g.n} transaksi`,GROUPS[g.k]?{q:g.k}:{c:g.k}])
   const d=by(X,t=>t.d)[0],top=[...d.l].sort((a,b)=>b.v-a.v)[0]
   o.push(['📅',`${dName(d.k)} hari paling boros: ${jt(d.v)}`,`Terbesar: ${top.n||top.c} ${jt(top.v)}`,{q:d.k}])
@@ -386,7 +395,7 @@ let toastT;function toast(msg,label,fn){const t=$('toast');t.textContent=msg;if(
 addEventListener('hashchange',()=>{render();scrollTo(0,0)})
 document.addEventListener('click',e=>{
   if(e.target.closest('[data-import]'))$('file').click()
-  const g=e.target.closest('[data-go]');if(g){const f=JSON.parse(g.dataset.go);q=f.q||'';fc=f.c||'';fa='';view()==='transaksi'?render():location.hash='transaksi'}
+  const g=e.target.closest('[data-go]');if(g){const f=JSON.parse(g.dataset.go);if(f.d){inp.d=f.d;location.hash='input'}else{q=f.q||'';fc=f.c||'';fa='';view()==='transaksi'?render():location.hash='transaksi'}}
   const id=e.target.id
   if(id==='ckx'||id==='cki'){ck=id.slice(2);render()}
   if(id==='newc'){const c=askNew('kategori',catsFor(inp.k));if(c){inp.v=$('av').value;inp.n=$('an').value;inp.a=$('aa').value;inp.c=c;render()}}
