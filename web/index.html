@@ -57,6 +57,7 @@ h1{font-size:20px;font-weight:600}h2{font-size:16px;font-weight:600}
 .r{display:flex;align-items:center;gap:12px;padding:11px 22px;border-top:1px solid var(--line);font-size:14.5px;width:100%;text-align:left;color:inherit;background:none;border-left:0;border-right:0;border-bottom:0}
 button.r{cursor:pointer}button.r:hover{background:var(--soft)}
 .r .e{font-size:18px;width:26px;flex:none}.r b{margin-left:auto;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+.cat{flex-wrap:wrap;row-gap:2px}.cat small{flex:0 0 100%;padding-left:38px}.cat small:empty{display:none}
 .r small{display:block;color:var(--mute);font-size:12.5px}
 .bar{height:12px;border-radius:0 4px 4px 0;display:block;min-width:2px}
 .good{color:var(--good)}
@@ -287,12 +288,17 @@ function catsFor(k){
   const used=by(TX().filter(t=>t.k===k),t=>t.c).sort((a,b)=>b.n-a.n).map(o=>o.k),inc=['Gaji','Project']
   return[...new Set([...used,...(k==='i'?[...inc,'Bonus','Lainnya']:Object.keys(EMO).filter(c=>!inc.includes(c))),...(inp.k===k&&inp.c?[inp.c]:[])])]
 }
+const accsFor=a=>[...new Set([...TX().filter(t=>t.k!=='t').map(t=>t.a),...(a?[a]:[])])].sort()
+// Select with a last option that asks for a new name; data-v remembers the choice to restore on cancel.
+const pick=(id,l,v,what)=>`<select class="in" id="${id}" data-new="${what}" data-v="${esc(v)}" required>${v?'':`<option value="" disabled selected>Pilih ${what}</option>`}${l.map(o=>`<option value="${esc(o)}"${o===v?' selected':''}>${esc(o)}</option>`).join('')}<option value="__new">+ Tambah ${what} baru…</option></select>`
+// A name that differs only in case is the existing one, not a new one.
+const askNew=(what,l)=>{const c=prompt(`Nama ${what} baru`)?.trim().slice(0,60);return c&&(l.find(o=>norm(o)===norm(c))||c)}
 function input(){
-  const d=inp.d||=today(),cats=catsFor(inp.k),accs=[...new Set(TX().filter(t=>t.k!=='t').map(t=>t.a))].sort(),day=TX().filter(t=>t.d===d)
+  const d=inp.d||=today(),cats=catsFor(inp.k),day=TX().filter(t=>t.d===d)
   if(!cats.includes(inp.c))inp.c=cats[0]
   return`<div class="g2 half">
   <form class="p add ${inp.k}" id="add"><div class="seg" role="radiogroup" aria-label="Jenis transaksi">${[['x','Pengeluaran'],['i','Pemasukan']].map(([k,n])=>`<label class="${k}"><input type="radio" name="k" value="${k}"${k===inp.k?' checked':''}>${n}</label>`).join('')}</div>
-  <div class="f2"><label>Tanggal<input class="in" type="date" id="ad" value="${d}" required></label><label>Akun<input class="in" id="aa" list="accs" value="${esc(inp.a)}" maxlength="60" placeholder="Contoh: BCA" autocomplete="off" required></label></div><datalist id="accs">${accs.map(a=>`<option value="${esc(a)}">`).join('')}</datalist>
+  <div class="f2"><label>Tanggal<input class="in" type="date" id="ad" value="${d}" required></label><label>Akun${pick('aa',accsFor(inp.a),inp.a,'akun')}</label></div>
   <label>Nominal<div class="amt"><span>Rp</span><input class="in" id="av" inputmode="numeric" autocomplete="off" placeholder="0" value="${esc(inp.v)}" required autofocus></div></label>
   <fieldset><legend>Kategori</legend><div class="chips">${cats.map(c=>`<label><input type="radio" name="c" value="${esc(c)}"${c===inp.c?' checked':''}><span><i>${emo(c)}</i>${esc(c)}</span></label>`).join('')}<button type="button" class="newc" id="newc">+ Kategori baru</button></div></fieldset>
   <label>Catatan<input class="in" id="an" maxlength="200" placeholder="${inp.k==='i'?'Contoh: gaji Desember':'Contoh: makan siang'}" value="${esc(inp.n)}"></label>
@@ -301,27 +307,41 @@ function input(){
 }
 // Edit popup: native <dialog>, removed again when it closes.
 function openEdit(t){
-  const cats=[...new Set([...catsFor('x'),...catsFor('i'),t.c])],accs=[...new Set(TX().filter(x=>x.k!=='t').map(x=>x.a))].sort(),o=l=>l.map(v=>`<option value="${esc(v)}">`).join('')
+  const cats=[...new Set([...catsFor('x'),...catsFor('i'),t.c])]
   document.body.insertAdjacentHTML('beforeend',`<dialog id="dlg" aria-labelledby="dlgh"><form class="add ${t.k}" id="edit" data-id="${esc(t.id)}"><h2 id="dlgh">Edit transaksi</h2>
   <div class="seg" role="radiogroup" aria-label="Jenis transaksi">${[['x','Pengeluaran'],['i','Pemasukan']].map(([k,n])=>`<label class="${k}"><input type="radio" name="ek" value="${k}"${k===t.k?' checked':''}>${n}</label>`).join('')}</div>
-  <div class="f2"><label>Tanggal<input class="in" type="date" id="ed" value="${t.d}" required></label><label>Akun<input class="in" id="ea" list="eal" value="${esc(t.a)}" maxlength="60" autocomplete="off" required></label></div>
+  <div class="f2"><label>Tanggal<input class="in" type="date" id="ed" value="${t.d}" required></label><label>Akun${pick('ea',accsFor(t.a),t.a,'akun')}</label></div>
   <label>Nominal<div class="amt"><span>Rp</span><input class="in" id="ev" inputmode="numeric" autocomplete="off" value="${Math.round(t.v).toLocaleString('id-ID')}" required></div></label>
-  <label>Kategori<input class="in" id="ec" list="ecl" value="${esc(t.c)}" maxlength="60" autocomplete="off" required></label>
+  <label>Kategori${pick('ec',cats,t.c,'kategori')}</label>
   <label>Catatan<input class="in" id="en" maxlength="200" value="${esc(t.n)}"></label>
-  <div class="acts"><button type="button" class="bt" id="ecancel">Batal</button><button class="bt pr" id="esave">Simpan perubahan</button></div>
-  <datalist id="eal">${o(accs)}</datalist><datalist id="ecl">${o(cats)}</datalist></form></dialog>`)
+  <div class="acts"><button type="button" class="bt" id="ecancel">Batal</button><button class="bt pr" id="esave">Simpan perubahan</button></div></form></dialog>`)
   const d=$('dlg');d.addEventListener('close',()=>d.remove());d.showModal();$('ev').select()
 }
 const VIEWS={dashboard:['Dashboard','M4 11l8-7 8 7v9H4z',dashboard],input:['Input Data','M12 5v14M5 12h14',input],laporan:['Laporan','M4 4v16h16M8 15l4-5 3 3 5-6',laporan],transaksi:['Transaksi','M3 6h18v13H3zM3 10h18',transaksi]}
 const view=()=>VIEWS[location.hash.slice(1)]?location.hash.slice(1):'dashboard'
 const amt=t=>`<b class="${t.k==='i'?'good':''}">${t.k==='i'?'+':''}${rp(t.v)}</b>`
 const card=(h,s,body,extra='')=>`<section class="p"><div class="hd"><div><h2>${h}</h2>${s?`<div class="s">${s}</div>`:''}</div>${extra}</div>${body}</section>`
+// Monthly average per category: the 3 calendar months before m, or every month for 'all'. Months without any record do not count.
+function monthlyAvg(m){
+  const has=months(),p=prevM(m),ms=m==='all'?has:[p,prevM(p),prevM(prevM(p))].filter(x=>has.includes(x)),avg=new Map
+  for(const t of TX())if(t.k===ck&&ms.includes(t.d.slice(0,7)))avg.set(t.c,(avg.get(t.c)||0)+t.v/ms.length)
+  return{n:ms.length,avg}
+}
+function avgLine(o,{n,avg}){
+  if(!n)return''
+  const a=avg.get(o.k)||0;if(month==='all')return`rata-rata ${jt(a)} per bulan`
+  if(a<=0)return`tidak ada di ${n} bln sebelumnya`
+  const z=Math.round((o.v/a-1)*100)  // a month still running would always look like a drop, so it gets no comparison
+  return`rata-rata ${n} bln ${jt(a)}`+(month>=today().slice(0,7)?'':z?` · ${z>0?'naik':'turun'} ${Math.abs(z)}%`:' · sama')
+}
 function dashboard(cur,prev){
-  const X=ex(cur),out=sum(X),inn=sum(inc(cur)),net=inn-out,K=cur.filter(t=>t.k===ck),[kn,col]=KN[ck],cats=by(K,t=>t.c),mx=Math.max(inn,out,1),rec=recurring(cur,prev),all=month==='all',per=all?'semua bulan':'bulan ini'
+  const X=ex(cur),out=sum(X),inn=sum(inc(cur)),net=inn-out,K=cur.filter(t=>t.k===ck),[kn,col]=KN[ck],cats=by(K,t=>t.c),mx=Math.max(inn,out,1),rec=recurring(cur,prev),all=month==='all',per=all?'semua bulan':'bulan ini',A=monthlyAvg(month)
+  // Categories with an average but nothing yet this month stay visible, at Rp0.
+  const rows=[...cats,...[...A.avg].filter(([k,v])=>v>0&&!cats.some(o=>o.k===k)).sort((a,b)=>b[1]-a[1]).map(([k])=>({k,v:0}))]
   const bar=(n,v,c)=>`<div style="padding:0 22px 16px"><div style="display:flex;justify-content:space-between;margin-bottom:6px"><span>${n}</span><b style="font-weight:600">${rp(v)}</b></div><i class="bar" style="width:${v/mx*100}%;background:${c}"></i></div>`
   return`<div class="g2"><div class="col">
   <section class="p"><div class="hd"><div><h2>${kn}</h2><div class="big${ck==='i'?' good':''}">${jt(sum(K))}</div><div class="s">${all?'Total semua bulan':'Akumulasi bulan ini'}</div></div><div style="display:grid;gap:10px;justify-items:end;align-content:start"><div class="tg" role="group" aria-label="Tampilkan">${Object.entries(KN).map(([k,[n]])=>`<button id="ck${k}" aria-pressed="${k===ck}">${n}</button>`).join('')}</div><div class="s">${all?'<i class="dt" style="background:#2f9e5b"></i>Pemasukan &nbsp; <i class="dt" style="background:#e0632d"></i>Pengeluaran':prev.length?`<i class="dt" style="background:${col}"></i>Bulan ini &nbsp; <i class="dt" style="background:#a8a29b"></i>Bulan lalu`:`Impor ${mName(prevM(month))} untuk membandingkan`}</div></div></div><div style="padding:0 14px 10px">${all?monthChart(cur):lineChart(cur,prev,month)}</div></section>
-  ${card('Kategori '+kn.toLowerCase(),cats.length+' kategori '+per,cats.map(o=>`<button class="r" data-go='${esc(JSON.stringify({c:o.k}))}'><span class="e">${emo(o.k)}</span><span style="width:92px;flex:none">${esc(o.k)}</span><span style="flex:1"><i class="bar" style="width:${o.v/cats[0].v*100}%;background:${col}"></i></span><b style="width:84px;text-align:right">${jt(o.v)}</b></button>`).join(''))}</div>
+  ${card('Kategori '+kn.toLowerCase(),cats.length+' kategori '+per,rows.map(o=>`<button class="r cat" data-go='${esc(JSON.stringify({c:o.k}))}'><span class="e">${emo(o.k)}</span><span style="width:92px;flex:none">${esc(o.k)}</span><span style="flex:1"><i class="bar" style="width:${o.v/(cats[0]?.v||1)*100}%;background:${col}"></i></span><b style="width:84px;text-align:right">${jt(o.v)}</b><small>${avgLine(o,A)}</small></button>`).join(''))}</div>
   <div class="col">${card('Temuan','Klik untuk lihat transaksinya',insights(cur,prev).map(([e,t,s,g])=>`<button class="r" data-go='${esc(JSON.stringify(g))}'><span class="e">${e}</span><span>${esc(t)}<small>${esc(s)}</small></span></button>`).join(''))}
   <section class="p"><div class="hd"><div><h2>Arus kas</h2><div class="big">${rp(net)}</div><div class="s">Pemasukan dikurangi pengeluaran</div></div></div>${bar('Pemasukan',inn,'#2f9e5b')}${bar('Pengeluaran',out,'#d9483b')}</section>
   ${rec.length?card('Tagihan rutin','Catatan dan nominal mirip dengan bulan lalu',rec.map(o=>`<div class="r"><span class="e">${emo(o.l[0].c)}</span><span>${esc(cap(o.k))}</span><b>${rp(o.v)}</b></div>`).join('')):''}
@@ -368,7 +388,7 @@ document.addEventListener('click',e=>{
   const g=e.target.closest('[data-go]');if(g){const f=JSON.parse(g.dataset.go);q=f.q||'';fc=f.c||'';fa='';view()==='transaksi'?render():location.hash='transaksi'}
   const id=e.target.id
   if(id==='ckx'||id==='cki'){ck=id.slice(2);render()}
-  if(id==='newc'){const c=prompt('Nama kategori baru')?.trim().slice(0,60);if(c){inp.v=$('av').value;inp.n=$('an').value;inp.a=$('aa').value;inp.c=c;render()}}
+  if(id==='newc'){const c=askNew('kategori',catsFor(inp.k));if(c){inp.v=$('av').value;inp.n=$('an').value;inp.a=$('aa').value;inp.c=c;render()}}
   const ed=e.target.closest('[data-edit]');if(ed)openEdit(DB.tx.find(t=>t.id===ed.dataset.edit))
   if(id==='ecancel'||id==='dlg')$('dlg').close()  // a click on the dialog itself is a click on the backdrop
   const del=e.target.closest('[data-del]');if(del&&confirm('Hapus transaksi ini?'))api('tx/'+encodeURIComponent(del.dataset.del),{method:'DELETE'}).then(()=>{load();toast('Transaksi dihapus.')},x=>toast(x.message))
@@ -400,6 +420,13 @@ document.addEventListener('submit',async e=>{e.preventDefault()
   try{await post('login',{username:$('un').value,password:$('pw').value});screen='loading';await load()}catch(x){$('err').textContent=x.message;go.disabled=false;go.textContent='Masuk';$('pw').select()}})
 document.addEventListener('change',async e=>{
   const t=e.target
+  if(t.dataset.new){
+    if(t.value==='__new'){
+      const c=askNew(t.dataset.new,[...t.options].slice(0,-1).map(o=>o.value).filter(Boolean))
+      if(c&&![...t.options].some(o=>o.value===c))t.add(new Option(c,c),t.options.length-1)
+      t.value=c||t.dataset.v
+    }
+    t.dataset.v=t.value;return}
   // Keep what was typed: switching type or date redraws the form.
   if(t.name==='k'||t.id==='ad'){inp.v=$('av').value;inp.n=$('an').value;inp.a=$('aa').value;if(t.name==='k'){inp.k=t.value;inp.c=''}else inp.d=t.value;render();return}
   if(t.name==='c'){inp.c=t.value;return}
