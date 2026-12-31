@@ -158,3 +158,13 @@ def test_edit_and_delete_survive_reimport(c):
     assert send(c, replace="1").status_code == 200  # neither the old Gaji nor the deleted Kopi comes back
     after = sorted((t["c"], t["v"]) for t in rows(c))
     assert after == [("Bonus", 12000), ("Kopi", 8000), ("Transfer", 500)]
+
+
+def test_manual_id_still_encoded_in_path(c):
+    """Vercel's Python runtime passes PATH_INFO without percent-decoding, so "m:" arrives as "m%3A"."""
+    tx = dict(day="2026-11-30", kind="x", amount=15000, category="Makan", account="BCA", note="nasi")
+    raw = lambda i: dict(base_url=c.base, environ_overrides={"PATH_INFO": "/api/tx/" + i.replace(":", "%3A")})
+    mid = c.post("/api/tx", json=tx, base_url=c.base).get_json()["id"]
+    r = c.put("/api/tx/x", json=dict(tx, amount=20000), **raw(mid))
+    assert r.status_code == 200 and [t["v"] for t in rows(c)] == [20000]
+    assert c.delete("/api/tx/x", **raw(r.get_json()["id"])).status_code == 200 and rows(c) == []

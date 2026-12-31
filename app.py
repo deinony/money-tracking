@@ -14,6 +14,7 @@ import time
 from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import unquote
 
 import openpyxl
 from flask import Flask, jsonify, request, send_from_directory, session
@@ -279,6 +280,7 @@ def read_tx():
 
 def drop(c, tx_id):
     """Delete one of the owner's rows; an imported one is also hidden from later imports."""
+    tx_id = unquote(tx_id)  # Vercel's runtime does not decode the path: "m:" arrives as "m%3A"
     c.execute(delete(EDIT).where(EDIT.c.owner == me(), EDIT.c.tx_id == tx_id))
     n = c.execute(delete(TX).where(TX.c.owner == me(), TX.c.id == tx_id)).rowcount
     if n and not tx_id.startswith(MANUAL):
